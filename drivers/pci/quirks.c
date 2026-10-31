@@ -20,6 +20,7 @@
 #include <linux/export.h>
 #include <linux/pci.h>
 #include <linux/isa-dma.h> /* isa_dma_bridge_buggy */
+#include <linux/kstrtox.h>
 #include <linux/init.h>
 #include <linux/iommu.h>
 #include <linux/delay.h>
@@ -5084,6 +5085,121 @@ static int  pci_quirk_wangxun_nic_acs(struct pci_dev *dev, u16 acs_flags)
 	return false;
 }
 
+/*
+ * Allow ACS to be overridden for PCIe ports that do not implement the ACS
+ * capability at all.  Some chipsets (notably the AMD "Promontory" family
+ * found on 300/400 series boards) route several downstream ports and
+ * integrated functions behind a switch that reports no ACS capability, so
+ * the IOMMU has to place every device behind it in a single group.  That
+ * prevents assigning any one of those devices to a guest on its own.
+ *
+ * These overrides tell the kernel to treat such ports as if they provided
+ * ACS, which allows the groups to be split.  The hardware does not actually
+ * enforce the isolation, so peer-to-peer DMA between devices that are now
+ * in different groups is not blocked by the IOMMU.  Only use this when the
+ * devices sharing the group are trusted.
+ */
+static bool acs_on_downstream;
+static bool acs_on_multifunction;
+
+#define NUM_ACS_IDS 16
+struct acs_on_id {
+	u16 vendor;
+	u16 device;
+};
+static struct acs_on_id acs_on_ids[NUM_ACS_IDS];
+static u8 max_acs_id;
+
+static __init int pcie_acs_override_setup(char *p)
+{
+	if (!p)
+		return -EINVAL;
+
+	while (*p) {
+		if (!strncmp(p, "downstream", 10))
+			acs_on_downstream = true;
+		if (!strncmp(p, "multifunction", 13))
+			acs_on_multifunction = true;
+		if (!strncmp(p, "id:", 3)) {
+			char opt[5];
+			u16 val;
+
+			if (max_acs_id >= NUM_ACS_IDS - 1) {
+				pr_warn("PCIe ACS override: out of free slots (%d)\n",
+					NUM_ACS_IDS);
+				goto next;
+			}
+
+			p += 3;
+			snprintf(opt, 5, "%s", p);
+			if (kstrtou16(opt, 16, &val)) {
+				pr_warn("PCIe ACS override: invalid vendor ID\n");
+				goto next;
+			}
+			acs_on_ids[max_acs_id].vendor = val;
+
+			p += strcspn(p, ":");
+			if (*p != ':') {
+				pr_warn("PCIe ACS override: missing device ID\n");
+				goto next;
+			}
+
+			p++;
+			snprintf(opt, 5, "%s", p);
+			if (kstrtou16(opt, 16, &val)) {
+				pr_warn("PCIe ACS override: invalid device ID\n");
+				goto next;
+			}
+			acs_on_ids[max_acs_id].device = val;
+			max_acs_id++;
+		}
+next:
+		p += strcspn(p, ",");
+		if (*p == ',')
+			p++;
+	}
+
+	if (acs_on_downstream || acs_on_multifunction || max_acs_id)
+		pr_warn("PCIe ACS overrides enabled; this may allow non-IOMMU protected peer-to-peer DMA\n");
+
+	return 0;
+}
+early_param("pcie_acs_override", pcie_acs_override_setup);
+
+static int pcie_acs_overrides(struct pci_dev *dev, u16 acs_flags)
+{
+	int i;
+
+	/*
+	 * Never override devices that are not PCIe or that implement the
+	 * standard ACS capability; those report their real state.
+	 */
+	if (!pci_is_pcie(dev) || dev->acs_cap)
+		return -ENOTTY;
+
+	for (i = 0; i < max_acs_id; i++)
+		if (acs_on_ids[i].vendor == dev->vendor &&
+		    acs_on_ids[i].device == dev->device)
+			return 1;
+
+	switch (pci_pcie_type(dev)) {
+	case PCI_EXP_TYPE_DOWNSTREAM:
+	case PCI_EXP_TYPE_ROOT_PORT:
+		if (acs_on_downstream)
+			return 1;
+		break;
+	case PCI_EXP_TYPE_ENDPOINT:
+	case PCI_EXP_TYPE_UPSTREAM:
+	case PCI_EXP_TYPE_LEG_END:
+	case PCI_EXP_TYPE_RC_END:
+		if (acs_on_multifunction && dev->multifunction)
+			return 1;
+		break;
+	}
+
+	return -ENOTTY;
+}
+
 static const struct pci_dev_acs_enabled {
 	u16 vendor;
 	u16 device;
@@ -5252,6 +5368,8 @@ static const struct pci_dev_acs_enabled {
 	{ PCI_VENDOR_ID_ZHAOXIN, PCI_ANY_ID, pci_quirk_zhaoxin_pcie_ports_acs },
 	/* Wangxun nics */
 	{ PCI_VENDOR_ID_WANGXUN, PCI_ANY_ID, pci_quirk_wangxun_nic_acs },
+	/* Command-line ACS overrides, see pcie_acs_override_setup() */
+	{ PCI_ANY_ID, PCI_ANY_ID, pcie_acs_overrides },
 	{ 0 }
 };
 

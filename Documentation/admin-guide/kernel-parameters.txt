@@ -5306,6 +5306,22 @@ Kernel parameters
 				to disable PCIe TLP Processing Hints support
 				system-wide.
 
+	pcie_acs_override=
+			[PCIE] Treat PCIe ports that do not implement the ACS
+			capability as if they did, so that the IOMMU can place
+			the devices behind them in separate groups.  The
+			isolation is not enforced by the hardware, so
+			peer-to-peer DMA between the devices is not blocked by
+			the IOMMU.  Only use this if all devices that shared a
+			group are trusted.
+		downstream
+			Override root ports and downstream ports.
+		multifunction
+			Override multi-function devices.
+		id:nnnn:mmmm
+			Override a specific device given as hex
+			vendor:device.  May be given up to 15 times.
+
 	pcie_aspm=	[PCIE] Forcibly enable or ignore PCIe Active State Power
 			Management.
 		off	Don't touch ASPM configuration at all.  Leave any
